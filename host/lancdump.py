@@ -802,6 +802,8 @@ def main():
             page, addr = int(args[1], 16), int(args[2], 16)
             for i, d in enumerate(r.peek(page, addr, int(args[3]) if len(args) == 4 else 1)):
                 print(f'{page:X}:{(addr + i) % 256:02X}  ' + ('live' if d is None else f'{d:02X}'))
+            if page not in r.addr_pages:   # leave the cursor on a page 0/EEPROM page, not a register page
+                r.page_to(min(r.addr_pages, key=lambda b: (abs(b - page), b)))
         elif mode == 'stats':
             print('\n'.join(stats(r)))
         elif mode == 'specs':
