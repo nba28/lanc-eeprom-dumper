@@ -232,7 +232,9 @@ class Lanc:
             if (p, a) != (page, addr):
                 raise LancError(f'page {p:X} shows address {a:02X}, not {addr:02X}: this camera '
                                 f'does not keep the address across pages, so {page:X}:{addr:02X} '
-                                'cannot be reached without address +/- there (refused)')
+                                'cannot be reached without address +/- there (refused). Only if '
+                                f'you accept that risk: add page {page:X} to ADDR_PAGES in the '
+                                'sketch (see README)')
             return
         for _ in range(600):
             self.page_to(page)
