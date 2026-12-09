@@ -7,8 +7,9 @@
   python3 lancdump.py read              current page:address:data
   python3 lancdump.py goto 8 10         move the service cursor to page 8, address 10
   python3 lancdump.py peek 7 A7 [N]     read N cells (default 1) from page:address on
-  python3 lancdump.py stats             drum hours, first power-on, condensation, error history
-  python3 lancdump.py specs             model name, i.LINK ID, test mode / page select state
+  python3 lancdump.py stats [A.bin]     drum hours, first power-on, condensation, error history
+  python3 lancdump.py specs [A.bin]     model name, i.LINK ID, test mode / page select state
+                                        (with a dump file: offline, only what the dump holds)
   python3 lancdump.py dump              EEPROM pages (8, A-F), read twice, compared, saved (~12 min)
   python3 lancdump.py dump-ext          pages 1B/1E/1F (needs ALLOW_PAGE_SELECT = 1 in the sketch):
                                         0:10 = 01, dump B/E/F, 0:10 back to 00 (~5 min)
@@ -376,6 +377,20 @@ def diff(path_a, path_b):
     print(f'{len(rows)} bytes differ')
 
 
+class DumpFile:
+    """A saved .bin in place of the camera, for stats/specs: only its dumped pages."""
+    def __init__(self, path, pages=None):
+        self.mem = open(path, 'rb').read()
+        if len(self.mem) != 4096:
+            raise LancError(f'{path}: not a 4096-byte dump')
+        self.pages = set(pages or MODEL['eeprom'])
+
+    def peek(self, page, addr, n=1):
+        if page not in self.pages:
+            raise LancError(f'page {page:X} is not in the dump (only readable on the camera)')
+        return list(self.mem[page * 256 + addr:page * 256 + addr + n])
+
+
 def bcd(b):
     return None if b is None or b >> 4 > 9 or b & 15 > 9 else (b >> 4) * 10 + (b & 15)
 
@@ -404,17 +419,23 @@ def stats(r, m=None):
     m = m or MODEL
     if 'hours' not in m:
         raise LancError(f'no usage-record addresses known for {m["name"]}')
-    h = list(map(bcd, r.peek(*m['hours'], 3)))
-    lines = [f'drum hours:           ' +
-             (f'{h[0] * 10000 + h[1] * 100 + h[2]} h' if None not in h else 'unreadable')]
-    lines.append(f'first power-on:       {bcd_date(r.peek(*m["first_on"], 3))}')
-    lines.append(f'last condensation:    {bcd_date(r.peek(*m["condensation"], 3))}')
-    names = ['1st', '2nd', '3rd', '4th', '5th', 'last']
-    codes = [(n, diag_code(r.peek(p, a, 3))) for n, (p, a) in zip(names, m['diag'])]
-    codes = [(n, c) for n, c in codes if c]
-    lines.append('error history:        ' + ('none' if not codes else ''))
-    for n, c in codes:
-        lines.append(f'  {n:>4}  {c}  {m["diag_codes"].get(c, "")}')
+    lines = []
+    try:
+        h = list(map(bcd, r.peek(*m['hours'], 3)))
+        lines.append('drum hours:           ' +
+                     (f'{h[0] * 10000 + h[1] * 100 + h[2]} h' if None not in h else 'unreadable'))
+        lines.append(f'first power-on:       {bcd_date(r.peek(*m["first_on"], 3))}')
+        lines.append(f'last condensation:    {bcd_date(r.peek(*m["condensation"], 3))}')
+        names = ['1st', '2nd', '3rd', '4th', '5th', 'last']
+        codes = [(n, diag_code(r.peek(p, a, 3))) for n, (p, a) in zip(names, m['diag'])]
+        codes = [(n, c) for n, c in codes if c]
+        lines.append('error history:        ' + ('none' if not codes else ''))
+        for n, c in codes:
+            lines.append(f'  {n:>4}  {c}  {m["diag_codes"].get(c, "")}')
+    except LancError as e:
+        if not isinstance(r, DumpFile):
+            raise
+        lines.append(f'usage records:        only readable on the camera ({str(e).split(" (")[0]})')
     if 'emergency' in m:
         p, a, n = m['emergency']
         cells = r.peek(p, a, n)
@@ -439,9 +460,10 @@ def specs(r, m=None):
     t = r.peek(*m['test_mode'])[0]
     lines.append(f'test mode {m["test_mode"][0]:X}:{m["test_mode"][1]:02X}:       '
                  + ('off (00)' if t == 0 else f'{t:02X}  <-- not 00: the camera is in a service test mode'))
-    s = r.peek(*m['page_select'])[0]
-    lines.append(f'page select {m["page_select"][0]:X}:{m["page_select"][1]:02X}:     '
-                 + ('00' if s == 0 else f'{s:02X}  <-- should be 00 (lancdump.py pagesel 0)'))
+    if not isinstance(r, DumpFile):   # a live switch: never in a dump
+        s = r.peek(*m['page_select'])[0]
+        lines.append(f'page select {m["page_select"][0]:X}:{m["page_select"][1]:02X}:     '
+                     + ('00' if s == 0 else f'{s:02X}  <-- should be 00 (lancdump.py pagesel 0)'))
     return lines
 
 
@@ -541,6 +563,11 @@ def selftest():
     with tempfile.TemporaryDirectory() as d:
         got, unstable = dump(r, d)
         assert 'UNSTABLE page D addr 40' in open(glob.glob(d + '/*.txt')[0]).read()
+        f = DumpFile(glob.glob(d + '/*.bin')[0])
+        out = '\n'.join(specs(f) + stats(f))
+        assert 'DCR-TRV950' in out and '08 00 46 01 02 AA BB CC' in out and 'off (00)' in out, out
+        assert 'usage records:        only readable on the camera' in out and 'emergency memory C:F4' in out, out
+        assert 'drum hours' not in out and 'page select' not in out, out
     assert set(unstable) == fake.live, unstable
     for p in MODEL['eeprom']:
         for i in range(p * 256, p * 256 + 256):
@@ -607,6 +634,13 @@ def main():
         return selftest()
     if mode == 'diff' and len(args) == 3:
         return diff(args[1], args[2])
+    if mode in ('stats', 'specs') and len(args) == 2:   # offline, from a saved dump
+        try:
+            f = DumpFile(args[1], pages)
+        except (OSError, LancError) as e:
+            sys.exit(f'error: {e}')
+        print(f'from {args[1]} (pages {",".join(f"{p:X}" for p in sorted(f.pages))})')
+        return print('\n'.join((stats if mode == 'stats' else specs)(f)))
     if mode not in ('info', 'monitor', 'read', 'goto', 'peek', 'stats', 'specs', 'dump',
                     'dump-ext', 'pagesel') or \
             (mode == 'goto' and len(args) != 3) or (mode == 'peek' and len(args) not in (3, 4)) or \

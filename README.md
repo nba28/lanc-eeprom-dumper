@@ -78,6 +78,7 @@ python3 host/lancdump.py info       # check the board answers
 python3 host/lancdump.py monitor    # wiring test, sends nothing (Ctrl-C)
 python3 host/lancdump.py stats      # drum hours, dates, error history (~1 min)
 python3 host/lancdump.py specs      # model name, i.LINK ID, test mode
+python3 host/lancdump.py specs dumps/eeprom-….bin  # offline, from a saved dump
 python3 host/lancdump.py peek 7 A7 3  # any cells: page, address, count
 python3 host/lancdump.py dump       # EEPROM pages 8, A-F, two passes compared (~12 min)
 python3 host/lancdump.py dump-ext   # 1B/1E/1F, needs ALLOW_PAGE_SELECT = 1
