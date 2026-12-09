@@ -10,7 +10,8 @@
   python3 lancdump.py stats [A.bin]     drum hours, first power-on, condensation, error history
   python3 lancdump.py specs [A.bin]     model name, i.LINK ID, test mode / page select state
                                         (with a dump file: offline, only what the dump holds)
-  python3 lancdump.py dump              EEPROM pages (8, A-F), read twice, compared, saved (~12 min)
+  python3 lancdump.py dump              EEPROM pages (8, A-F), read twice, compared, saved, plus
+                                        the usage records (page 7), read live (~13 min)
   python3 lancdump.py dump-ext          pages 1B/1E/1F (needs ALLOW_PAGE_SELECT = 1 in the sketch):
                                         0:10 = 01, dump B/E/F, 0:10 back to 00 (~5 min)
   python3 lancdump.py pagesel 0         put 0:10 back to 00 if dump-ext was cut off
@@ -44,6 +45,7 @@ MODELS = {
         # readout, 2/3/5/6/7 command registers, 4/9 undocumented.
         eeprom=(0x8, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF), ext=(0xB, 0xE, 0xF), addr_pages=0xFD01,
         hours=(0x7, 0xA7), first_on=(0x7, 0xC8), condensation=(0x7, 0xCB),
+        records=(0x7, 0xA7, 0xCD),   # all of the above; RAM, so `dump` reads it live
         diag=[(0x7, a) for a in (0xB0, 0xB4, 0xB8, 0xBC, 0xC0, 0xC4)],   # 1st..5th, last
         emergency=(0xC, 0xF4, 12), model_name=(0x8, 0x7A, 16), node_id=(0x8, 0x8C),
         test_mode=(0xD, 0x10), page_select=(0x0, 0x10),
@@ -281,8 +283,26 @@ class Lanc:
         return mem, live
 
 
-def dump(r, out_dir=OUT_DIR, pages=None, name='eeprom', prefix=''):
+def read_records(r):
+    """The model's usage records (not EEPROM) as {index: value or None}, or {} if this
+    camera can't be read that way."""
+    if 'records' not in MODEL:
+        return {}
+    p, lo, hi = MODEL['records']
+    try:
+        vals = r.peek(p, lo, hi - lo + 1)
+    except LancError as e:
+        if 'does not keep the address' not in str(e):
+            raise
+        print(f'usage records skipped: {e}', flush=True)
+        return {}
+    print(f'usage records {p:X}:{lo:02X}-{hi:02X} read', flush=True)
+    return {p * 256 + lo + i: v for i, v in enumerate(vals)}
+
+
+def dump(r, out_dir=OUT_DIR, pages=None, name='eeprom', prefix='', records=True):
     pages = pages or MODEL['eeprom']
+    rec = read_records(r) if records else {}
     a, live_a = r.read_all('pass 1/2', pages)
     b, live_b = r.read_all('pass 2/2', pages)
     unstable = {}   # index -> every value seen
@@ -294,6 +314,10 @@ def dump(r, out_dir=OUT_DIR, pages=None, name='eeprom', prefix=''):
             a[i] = votes[0]
         else:
             unstable[i] = sorted(passes | {v for v in votes if v is not None})
+    for i, v in rec.items():   # stored at their page in the .bin, like the EEPROM pages
+        a[i] = v or 0
+        if v is None:
+            unstable[i] = []
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, time.strftime(f'{name}-%Y%m%d-%H%M%S'))
     with open(stem + '.bin', 'wb') as f:
@@ -303,15 +327,22 @@ def dump(r, out_dir=OUT_DIR, pages=None, name='eeprom', prefix=''):
                 f'Other pages are zeros in the .bin.\n')
         if prefix:
             f.write(f'Read with 0:10 = 01: page {prefix}X is stored at the place of page X.\n')
+        if rec:
+            lo, hi = min(rec), max(rec)
+            f.write(f'{RECORDS_MARK} {lo >> 8:X}:{lo & 0xFF:02X}-{hi & 0xFF:02X}, read live once, '
+                    'stored at that place in the .bin.\n')
         for i, seen in unstable.items():
             f.write(f'UNSTABLE page {prefix}{i >> 8:X} addr {i & 0xFF:02X}: saw '
-                    f'{" ".join(f"{v:02X}" for v in seen)} (shown as -- below; never restore it)\n')
+                    f'{" ".join(f"{v:02X}" for v in seen) or "live data"} '
+                    '(shown as -- below; never restore it)\n')
         for page in pages:
             f.write(f'page {prefix}{page:X}\n     ' + ' '.join(f'{x:X} ' for x in range(16)) + '\n')
             for row in range(16):
                 f.write(f'  {row:X}0 ' + ' '.join(
                     '--' if i in unstable else f'{a[i]:02X}'
                     for i in range(page * 256 + row * 16, page * 256 + row * 16 + 16)) + '\n')
+        if rec:
+            f.write('\n' + '\n'.join(stats(DumpFile(stem + '.bin', pages, set(rec)))) + '\n')
     if unstable:
         print(f'SAVED WITH {len(unstable)} UNSTABLE CELLS (listed at the top of the .txt): '
               f'{stem}.bin and .txt')
@@ -350,7 +381,7 @@ def dump_ext(r, out_dir=OUT_DIR):
                         'Set it to 1 and flash again to read 1B/1E/1F.')
     set_page_select(r, 1)
     try:
-        got, unstable = dump(r, out_dir, MODEL['ext'], 'eeprom-1B1E1F', prefix='1')
+        got, unstable = dump(r, out_dir, MODEL['ext'], 'eeprom-1B1E1F', prefix='1', records=False)
     finally:
         try:
             set_page_select(r, 0)
@@ -377,18 +408,29 @@ def diff(path_a, path_b):
     print(f'{len(rows)} bytes differ')
 
 
+RECORDS_MARK = 'Usage records:'
+
+
 class DumpFile:
-    """A saved .bin in place of the camera, for stats/specs: only its dumped pages."""
-    def __init__(self, path, pages=None):
+    """A saved .bin in place of the camera, for stats/specs: only the cells it holds,
+    i.e. the dumped pages, plus the usage records if its .txt says they were read."""
+    def __init__(self, path, pages=None, extra=()):
         self.mem = open(path, 'rb').read()
         if len(self.mem) != 4096:
             raise LancError(f'{path}: not a 4096-byte dump')
         self.pages = set(pages or MODEL['eeprom'])
+        self.cells = {i for p in self.pages for i in range(p * 256, p * 256 + 256)} | set(extra)
+        txt = os.path.splitext(path)[0] + '.txt'
+        if 'records' in MODEL and os.path.exists(txt):
+            if any(l.startswith(RECORDS_MARK) for l in open(txt, errors='replace')):
+                p, lo, hi = MODEL['records']
+                self.cells |= set(range(p * 256 + lo, p * 256 + hi + 1))
 
     def peek(self, page, addr, n=1):
-        if page not in self.pages:
-            raise LancError(f'page {page:X} is not in the dump (only readable on the camera)')
-        return list(self.mem[page * 256 + addr:page * 256 + addr + n])
+        idx = [page * 256 + (addr + i) % 256 for i in range(n)]
+        if not all(i in self.cells for i in idx):
+            raise LancError(f'{page:X}:{addr:02X} is not in the dump (only readable on the camera)')
+        return [self.mem[i] for i in idx]
 
 
 def bcd(b):
@@ -563,11 +605,15 @@ def selftest():
     with tempfile.TemporaryDirectory() as d:
         got, unstable = dump(r, d)
         assert 'UNSTABLE page D addr 40' in open(glob.glob(d + '/*.txt')[0]).read()
-        f = DumpFile(glob.glob(d + '/*.bin')[0])
-        out = '\n'.join(specs(f) + stats(f))
+        path = glob.glob(d + '/*.bin')[0]
+        assert got[0x7A7:0x7AA] == fake.mem[0x7A7:0x7AA] and '1234 h' in open(path[:-4] + '.txt').read()
+        out = '\n'.join(specs(DumpFile(path)) + stats(DumpFile(path)))   # records via the .txt
         assert 'DCR-TRV950' in out and '08 00 46 01 02 AA BB CC' in out and 'off (00)' in out, out
-        assert 'usage records:        only readable on the camera' in out and 'emergency memory C:F4' in out, out
-        assert 'drum hours' not in out and 'page select' not in out, out
+        assert '1234 h' in out and 'last  E:20:00' in out and 'page select' not in out, out
+        bare = os.path.join(d, 'copy.bin')   # a .bin without its .txt: no records claimed
+        open(bare, 'wb').write(open(path, 'rb').read())
+        out = '\n'.join(stats(DumpFile(bare)))
+        assert 'only readable on the camera' in out and 'drum hours' not in out, out
     assert set(unstable) == fake.live, unstable
     for p in MODEL['eeprom']:
         for i in range(p * 256, p * 256 + 256):

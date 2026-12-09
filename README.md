@@ -78,9 +78,9 @@ python3 host/lancdump.py info       # check the board answers
 python3 host/lancdump.py monitor    # wiring test, sends nothing (Ctrl-C)
 python3 host/lancdump.py stats      # drum hours, dates, error history (~1 min)
 python3 host/lancdump.py specs      # model name, i.LINK ID, test mode
-python3 host/lancdump.py specs dumps/eeprom-….bin  # offline, from a saved dump
+python3 host/lancdump.py stats dumps/eeprom-….bin  # offline, from a saved dump
 python3 host/lancdump.py peek 7 A7 3  # any cells: page, address, count
-python3 host/lancdump.py dump       # EEPROM pages 8, A-F, two passes compared (~12 min)
+python3 host/lancdump.py dump       # EEPROM 8, A-F (two passes) + usage records (~13 min)
 python3 host/lancdump.py dump-ext   # 1B/1E/1F, needs ALLOW_PAGE_SELECT = 1
 python3 host/lancdump.py pagesel 0  # only if dump-ext was cut off
 python3 host/lancdump.py diff a.bin b.bin
@@ -116,7 +116,7 @@ DCR-TRV940/TRV950 memory map:
 |---|---|---|
 | 8, A-F | EEPROM: adjustment data | `dump` |
 | 1B, 1E, 1F | EEPROM, shown as B/E/F while 0:10 = 01 | `dump-ext` |
-| 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats` |
+| 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats`, `dump` |
 | 0, 1, 2-6, 9 | switches, live values, registers | `peek` only |
 
 **Another model:** look up its EEPROM pages and service-mode records, set `ADDR_PAGES`
