@@ -254,15 +254,19 @@ class Lanc:
         """The records window on a command-register page (see gate.h): entering the page
         puts the cursor at 00; it goes down through FF to `lo` and moves only within
         00 / lo..FF, which the firmware enforces as well."""
-        for _ in range(600):
+        last = None   # (address, step) of the previous move: the next reading must be
+        for _ in range(600):   # that address or exactly one step on, anything else stops
             self.page_to(page)
             a = self.read(2)[1]
+            if last and a not in (last[0], (last[0] + last[1]) % 256):
+                raise LancError(f'{page:X}:{last[0]:02X} moved to {a:02X}, not by one step: stopped')
             if a == addr:
                 return
             if a != 0 and a < lo:
                 raise LancError(f'cursor at {page:X}:{a:02X}, outside the records window: stopped')
             down = a == 0 or (addr != 0 and a > addr)
             self.cmd(ADDR_DN if down else ADDR_UP)
+            last = (a, -1 if down else 1)
         raise LancError(f'could not reach page {page:X} address {addr:02X}')
 
     def peek(self, page, addr, n=1):
@@ -555,6 +559,7 @@ class FakePort:
         # keeps_addr=False: like the DCR-TRV950, a page change puts the address at 00
         self.rng, self.pagesel, self.keeps_addr = random.Random(seed), pagesel, keeps_addr
         self.records, self.visited = records, set()   # every page:address the cursor was on
+        self.jump_at = None   # page:address where one address step moves by 2 (a misbehaving camera)
         self.mem = bytearray(self.rng.randrange(256) for _ in range(4096))
         self.mem[0x010] = 0                                               # 0:10 page select
         self.alt = bytes(self.rng.randrange(256) for _ in range(4096))  # 1B/1E/1F
@@ -605,7 +610,10 @@ class FakePort:
                     if not self.keeps_addr:
                         self.addr = 0
                 elif self.code in (ADDR_UP, ADDR_DN):
-                    self.addr = (self.addr + (1 if self.code == ADDR_UP else -1)) % 256
+                    step = 1 if self.code == ADDR_UP else -1
+                    if self.page * 256 + self.addr == self.jump_at:
+                        step, self.jump_at = 2 * step, None
+                    self.addr = (self.addr + step) % 256
                 elif self.code in (DATA_UP, DATA_DN):
                     self.data_cmds.append(self.code)
                     self.mem[0x010] += 1 if self.code == DATA_UP else -1
@@ -679,6 +687,15 @@ def selftest():
         assert 'not touching' in str(e) and len(fake.data_cmds) == 2
     assert not fake.refused, f'script sent something the gate refuses: {fake.refused}'
     assert not fake.visited & set(range(0x701, 0x7A7)), 'cursor went onto 7:01-7:A6'
+    jumpy = FakePort()   # one step on page 7 skips an address: stop right there
+    jumpy.jump_at = 0x7F0
+    j = Lanc(jumpy)
+    j.info()
+    try:
+        j.peek(0x7, 0xA7)
+        raise AssertionError('a double step on page 7 went unnoticed')
+    except LancError as e:
+        assert 'not by one step' in str(e) and not jumpy.refused, e
     keeper = FakePort(keeps_addr=True, records=None)   # a camera that keeps the address
     k = Lanc(keeper)
     k.info()
