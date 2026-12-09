@@ -91,7 +91,7 @@ camera when done.
 Send the `.bin` and `.txt` with the exact model and region. The EEPROM may hold the
 serial number, so share it only with people you trust.
 
-**Wanted:** dumps from non-Japanese DCR-TRV950/TRV940 cameras. Please open an issue.
+**Wanted:** dumps from US, Canadian or general-export (E) DCR-TRV950s; TRV940s and PAL TRV950Es help too. Please [open an issue](../../issues/new?template=eeprom-dump.yml).
 
 ## Credits
 
