@@ -44,9 +44,10 @@
 #define ADDR_PAGES GATE_ADDR_PAGES_TRV950
 #endif
 
-/* 1 = allow the page-select switch 0:10 (00 <-> 01, RAM, never stored), which host
- * "dump" uses to also read EEPROM pages 1B/1E/1F, then sets back. Nothing else can
- * ever change. 0 = strictly read-only: no value changes at all, 1B/1E/1F not read. */
+/* 1 = allow the page-select switch 0:10 (00 <-> 01, RAM, never stored). The host only
+ * uses it when asked ("dump full", "dump-ext", "pagesel") to read EEPROM pages
+ * 1B/1E/1F, and always sets it back. Nothing else can ever change.
+ * 0 = strictly read-only: no value can change at all, even if the PC asks. */
 #ifndef ALLOW_PAGE_SELECT
 #define ALLOW_PAGE_SELECT 1
 #endif

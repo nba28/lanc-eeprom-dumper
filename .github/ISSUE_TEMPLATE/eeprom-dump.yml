@@ -28,9 +28,9 @@ body:
     attributes:
       label: Dump files
       description: >
-        Put the .bin and .txt files from ./dumps/ (both eeprom-... and
-        eeprom-1B1E1F-...) into a .zip and drag it here (GitHub doesn't
-        accept .bin attachments directly).
+        Put the .bin and .txt files from ./dumps/ into a .zip and drag it
+        here (GitHub doesn't accept .bin attachments directly). With
+        "dump full" there are two pairs: eeprom-... and eeprom-1B1E1F-...
     validations:
       required: true
   - type: textarea

@@ -10,9 +10,10 @@
   python3 lancdump.py stats [A.bin]     drum hours, first power-on, condensation, error history
   python3 lancdump.py specs [A.bin]     model name, i.LINK ID, test mode / page select state
                                         (with a dump file: offline, only what the dump holds)
-  python3 lancdump.py dump              the whole service-mode EEPROM (~18 min): pages 8, A-F
-                                        plus the usage records (page 7), then 1B/1E/1F (0:10 = 01,
-                                        dump B/E/F, 0:10 back to 00); each read twice and compared
+  python3 lancdump.py dump              EEPROM pages 8, A-F plus the usage records (page 7),
+                                        read twice and compared; changes nothing (~13 min)
+  python3 lancdump.py dump full         the whole service-mode EEPROM: the above, then 1B/1E/1F
+                                        (0:10 = 01, dump B/E/F, 0:10 back to 00) (~18 min)
   python3 lancdump.py dump-ext          only 1B/1E/1F (~5 min)
   python3 lancdump.py pagesel 0         put 0:10 back to 00 if dump-ext was cut off
   python3 lancdump.py diff A.bin B.bin  list the EEPROM bytes that differ between two dumps
@@ -398,15 +399,19 @@ def dump_ext(r, out_dir=OUT_DIR):
     return got, unstable
 
 
-def dump_all(r, out_dir=OUT_DIR, pages=None):
-    """`dump`: the given pages, or the model's whole EEPROM including 1B/1E/1F."""
+def dump_all(r, out_dir=OUT_DIR, pages=None, full=False):
+    """`dump`: what can be read without changing anything; `dump full`: also the pages
+    behind the page-select switch (1B/1E/1F), which it sets back."""
+    if full and MODEL.get('ext') and 'pagesel=on' not in (r.info_line or ''):
+        raise LancError('"dump full" needs ALLOW_PAGE_SELECT = 1 in the sketch')
     dump(r, out_dir, pages)
     if pages or not MODEL.get('ext'):
         return
-    if 'pagesel=on' in (r.info_line or ''):
+    if full:
         dump_ext(r, out_dir)
     else:
-        print('1B/1E/1F NOT read: the sketch has ALLOW_PAGE_SELECT = 0 (strictly read-only)')
+        print('not read: 1B/1E/1F (behind the page-select switch). '
+              'Run "lancdump.py dump full" to include them.')
 
 
 def diff(path_a, path_b):
@@ -653,15 +658,20 @@ def selftest():
     except LancError as e:
         assert 'does not keep the address' in str(e) and not other.refused
     fake.mem[0x010] = 0
-    with tempfile.TemporaryDirectory() as d:   # `dump`: the whole EEPROM, 0:10 set back
+    with tempfile.TemporaryDirectory() as d:   # plain `dump`: changes nothing
         dump_all(r, d)
+        assert not glob.glob(d + '/eeprom-1B*') and len(fake.data_cmds) == 2
+    with tempfile.TemporaryDirectory() as d:   # `dump full`: the whole EEPROM, 0:10 set back
+        dump_all(r, d, full=True)
         assert len(glob.glob(d + '/eeprom-2*.bin')) == len(glob.glob(d + '/eeprom-1B*.bin')) == 1
     assert fake.data_cmds == [DATA_UP, DATA_DN] * 2 and fake.mem[0x010] == 0, fake.data_cmds
-    ro = Lanc(FakePort(pagesel=False))   # strictly read-only sketch: no 1B/1E/1F, no data +/-
+    ro = Lanc(FakePort(pagesel=False))   # strictly read-only sketch: "dump full" refuses up front
     ro.info()
-    with tempfile.TemporaryDirectory() as d:
-        dump_all(ro, d)
-        assert not glob.glob(d + '/eeprom-1B*') and not ro.port.data_cmds
+    try:
+        dump_all(ro, full=True)
+        raise AssertionError('dump full ran on a read-only sketch')
+    except LancError as e:
+        assert 'ALLOW_PAGE_SELECT' in str(e) and not ro.port.data_cmds and not ro.port.sent[1:]
     try:
         dump_ext(ro)
         raise AssertionError('dump-ext ran on a read-only sketch')
@@ -708,7 +718,7 @@ def main():
         return print('\n'.join((stats if mode == 'stats' else specs)(f)))
     if mode not in ('info', 'monitor', 'read', 'goto', 'peek', 'stats', 'specs', 'dump',
                     'dump-ext', 'pagesel') or \
-            (mode == 'goto' and len(args) != 3) or (mode == 'peek' and len(args) not in (3, 4)) or \
+            (mode == 'goto' and len(args) != 3) or (mode == 'dump' and args[1:] not in ([], ['full'])) or (mode == 'peek' and len(args) not in (3, 4)) or \
             (mode == 'pagesel' and (len(args) != 2 or args[1] not in ('0', '1'))):
         sys.exit(__doc__)
     try:
@@ -745,7 +755,7 @@ def main():
         elif mode == 'specs':
             print('\n'.join(specs(r)))
         elif mode == 'dump':
-            dump_all(r, pages=pages)
+            dump_all(r, pages=pages, full=args[1:] == ['full'])
         elif mode == 'dump-ext':
             dump_ext(r)
         elif mode == 'pagesel':
