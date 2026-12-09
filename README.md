@@ -1,4 +1,4 @@
-# lanc-eeprom-dumper
+# lanc-service-reader
 
 Read a Sony camcorder's service memory over its LANC jack, using an Arduino (or similar
 board) as Sony's RM-95 service remote:

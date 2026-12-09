@@ -1,4 +1,4 @@
-/* Command gate for lanc-eeprom-dumper. Plain C, no Arduino calls, so
+/* Command gate for lanc-service-reader. Plain C, no Arduino calls, so
  * tests/test_gate.c compiles the exact same code on a PC.
  *
  * Every command from the PC passes gate_check() before it reaches the LANC
