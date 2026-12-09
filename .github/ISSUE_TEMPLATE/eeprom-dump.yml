@@ -1,0 +1,47 @@
+name: EEPROM dump
+description: Share a dump from your camcorder
+title: "Dump: <model>, <region>"
+labels: [dump]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Exact model from the label on the bottom
+      placeholder: DCR-TRV950
+    validations:
+      required: true
+  - type: input
+    id: region
+    attributes:
+      label: Region
+      description: e.g. US, Canada, Europe (PAL), Japan, JE tourist model
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board used
+      placeholder: Arduino Nano
+  - type: textarea
+    id: files
+    attributes:
+      label: Dump files
+      description: >
+        Put the .bin and .txt from ./dumps/ into a .zip and drag it here
+        (GitHub doesn't accept .bin attachments directly). Include the
+        1B/1E/1F files too if you ran dump-ext.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything odd during the dump (UNSTABLE cells, retries, errors)
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I understand the dump may contain my camera's serial number and usage counters, and it will be public.
+          required: true
