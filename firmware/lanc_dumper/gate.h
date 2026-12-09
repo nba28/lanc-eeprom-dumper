@@ -1,4 +1,4 @@
-/* Command gate for the LANC EEPROM dumper. Plain C, no Arduino calls, so
+/* Command gate for lanc-eeprom-dumper. Plain C, no Arduino calls, so
  * tests/test_gate.c compiles the exact same code on a PC.
  *
  * Every command from the PC passes gate_check() before it reaches the LANC
@@ -56,14 +56,17 @@ static bool gate_fresh(const gate_state *s, uint32_t now_ms)
 }
 
 /* Address +/- (38/36) is one bit away from data -/STORE (30/32): a glitch on the
- * line could turn one into the other, and on the RAM/command pages (2, 3, 5, 6, 7)
- * a data change acts at once (some of those registers start factory
- * initialization). So address +/- only goes out on a freshly confirmed page 0
- * or an EEPROM page (8, A-F, where changes stay in RAM until a STORE, which this
- * project never sends). Elsewhere only page +/- and FF00 are sent. */
-static bool gate_addr_page(uint8_t page)
+ * line could turn one into the other, and on RAM/command pages a data change acts
+ * at once (on the DCR-TRV940/950, some of those registers start factory
+ * initialization). So address +/- only goes out on a freshly confirmed page whose
+ * bit is set in addr_pages: page 0 (switches) and the EEPROM pages, where changes
+ * stay in RAM until a STORE, which this project never sends. Elsewhere only
+ * page +/- and FF00 are sent. DCR-TRV940/950: pages 0, 8, A-F = 0xFD01. */
+#define GATE_ADDR_PAGES_TRV950 0xFD01u
+
+static bool gate_addr_page(uint8_t page, uint16_t addr_pages)
 {
-    return page == 0x0 || page == 0x8 || page >= 0xA;
+    return page < 16 && (addr_pages >> page & 1);
 }
 
 /* Optional (allow_page_select): the page-select switch 0:10, 00 <-> 01, which
@@ -79,7 +82,7 @@ static bool gate_page_select(const gate_state *s, uint8_t key, uint32_t now_ms)
 /* NULL = the command may be sent, otherwise the reason it is refused.
  * Accepting anything other than FF00 forgets the position until new replies. */
 static const char *gate_check(gate_state *s, const uint8_t cmd[2], uint32_t now_ms,
-                              bool allow_page_select)
+                              uint16_t addr_pages, bool allow_page_select)
 {
     const char *why = 0;
     uint8_t k = cmd[1];
@@ -88,8 +91,8 @@ static const char *gate_check(gate_state *s, const uint8_t cmd[2], uint32_t now_
     else if (k == 0x00 || k == 0x67 || k == 0x65)
         why = 0;
     else if (k == 0x38 || k == 0x36)
-        why = gate_fresh(s, now_ms) && gate_addr_page(s->page)
-                  ? 0 : "address +/- only on a confirmed page 0, 8 or A-F (send FF00 first)";
+        why = gate_fresh(s, now_ms) && gate_addr_page(s->page, addr_pages)
+                  ? 0 : "address +/- only on a confirmed ADDR_PAGES page (send FF00 first)";
     else if (k == 0x34 || k == 0x30)
         why = !allow_page_select ? "data +/- is off (ALLOW_PAGE_SELECT = 0)"
               : gate_page_select(s, k, now_ms) ? 0 : "data +/- only for 0:10, 00 <-> 01";

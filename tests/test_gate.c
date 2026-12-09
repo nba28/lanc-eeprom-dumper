@@ -8,7 +8,7 @@
 static int ok(gate_state *s, uint8_t a, uint8_t b, uint32_t t, bool ps)
 {
     uint8_t c[2] = {a, b};
-    return gate_check(s, c, t, ps) == NULL;
+    return gate_check(s, c, t, GATE_ADDR_PAGES_TRV950, ps) == NULL;
 }
 
 static void reply(gate_state *s, uint8_t p, uint8_t a, uint8_t d, uint32_t t)
@@ -111,6 +111,14 @@ int main(void)
     assert(count(&s, 4001, true) == 3);     /* no address +/- on command pages */
     at(&s, 0, 0x10, 0, 4000);
     assert(count(&s, 4001, false) == 5 && count(&s, 4001, true) == 6);
+    /* another model's page map: address +/- follows the mask, nothing else changes */
+    for (int p = 0; p < 16; p++) {
+        uint8_t up[2] = {0xFF, 0x38};
+        at(&s, (uint8_t)p, 0x00, 0, 5000);
+        assert((gate_check(&s, up, 5001, 0x0005, false) == NULL) == (p == 0 || p == 2));
+    }
+    at(&s, 0, 0x00, 0, 5100);
+    assert(gate_check(&s, (uint8_t[]){0xFF, 0x38}, 5101, 0x0000, false) != NULL);   /* empty mask */
     printf("gate ok: 5 commands on EEPROM pages, 3 on command pages, +1 at 0:10 only with ALLOW_PAGE_SELECT\n");
     return 0;
 }

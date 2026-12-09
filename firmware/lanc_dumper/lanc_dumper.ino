@@ -1,9 +1,9 @@
-/* lanc_dumper: read the service-mode EEPROM pages of a Sony camcorder over LANC,
- * acting as the RM-95 adjustment remote. READ-ONLY: see gate.h for the only
- * commands that can reach the camera.
+/* lanc_dumper: read a Sony camcorder's service-mode memory over LANC (EEPROM
+ * backup, usage records, model info), acting as the RM-95 adjustment remote.
+ * READ-ONLY: see gate.h for the only commands that can reach the camera.
  *
  * Talks to host/lancdump.py over USB serial (115200), one line each way:
- *   PC -> board:  "?"     -> "INFO lanc-dumper v1 pagesel=off"
+ *   PC -> board:  "?"     -> "INFO lanc-dumper v2 pagesel=off addrpages=FD01"
  *                 "FF38"  -> "OK FF38" (sent for 4 frames) or "ERR FF38 <reason>"
  *   board -> PC:  every LANC frame as 16 hex digits, "NOLANC" (once a second
  *                 while there is no signal), "COLLISION ..." (read-back mismatch)
@@ -36,6 +36,14 @@
 #endif
 #endif
 
+/* Pages where the address may move (bit n = page n): page 0 and the EEPROM pages
+ * from your model's service manual, NEVER a RAM/command-register page. Other
+ * pages can still be read: the PC sets the address on one of these pages and then
+ * only steps the page. Default: DCR-TRV940/TRV950 (pages 0, 8, A-F). */
+#ifndef ADDR_PAGES
+#define ADDR_PAGES GATE_ADDR_PAGES_TRV950
+#endif
+
 /* 0 = strictly read-only. 1 = also allow the page-select switch 0:10 (00 <-> 01)
  * that host "dump-ext" uses to read pages 1B/1E/1F. Nothing else can ever change. */
 #ifndef ALLOW_PAGE_SELECT
@@ -43,7 +51,7 @@
 #endif
 /* ------------------------------------------------------------------------------ */
 
-#define FW_VERSION  1
+#define FW_VERSION  2
 #define CMD_REPEATS 4         /* frames per command; the camera acts after 3-4 */
 
 #if defined(__AVR__)
@@ -127,13 +135,16 @@ static void handle_line(const char *line)
     if (strcmp(line, "?") == 0) {
         Serial.print(F("INFO lanc-dumper v"));
         Serial.print(FW_VERSION);
-        Serial.println(ALLOW_PAGE_SELECT ? F(" pagesel=on") : F(" pagesel=off"));
+        Serial.print(ALLOW_PAGE_SELECT ? F(" pagesel=on") : F(" pagesel=off"));
+        char mask[24];
+        snprintf(mask, sizeof mask, " addrpages=%04X", (unsigned)(ADDR_PAGES & 0xFFFF));
+        Serial.println(mask);
     } else if (!gate_parse_cmd(line, c)) {
         Serial.println(F("ERR bad line"));
     } else if (repeats > 0) {
         Serial.println(F("ERR busy"));   /* never cut a command short */
     } else {
-        const char *why = gate_check(&cam, c, millis(), ALLOW_PAGE_SELECT);
+        const char *why = gate_check(&cam, c, millis(), ADDR_PAGES, ALLOW_PAGE_SELECT);
         char msg[16];
         snprintf(msg, sizeof msg, "%02X%02X", c[0], c[1]);
         if (why) {

@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""PC side of lanc_dumper: back up a Sony camcorder's EEPROM over LANC (read-only).
+"""PC side of lanc_dumper: read a Sony camcorder's service-mode memory over LANC
+(read-only): EEPROM backup, usage records (drum hours, error history), model info.
 
-  python3 lancdump.py info              firmware version, and whether page select is compiled in
+  python3 lancdump.py info              firmware version, page select, address pages
   python3 lancdump.py monitor           print every LANC frame (sends nothing)
   python3 lancdump.py read              current page:address:data
   python3 lancdump.py goto 8 10         move the service cursor to page 8, address 10
-  python3 lancdump.py dump              EEPROM pages 8, A-F, read twice, compared, saved (~12 min)
+  python3 lancdump.py peek 7 A7 [N]     read N cells (default 1) from page:address on
+  python3 lancdump.py stats             drum hours, first power-on, condensation, error history
+  python3 lancdump.py specs             model name, i.LINK ID, test mode / page select state
+  python3 lancdump.py dump              EEPROM pages (8, A-F), read twice, compared, saved (~12 min)
   python3 lancdump.py dump-ext          pages 1B/1E/1F (needs ALLOW_PAGE_SELECT = 1 in the sketch):
                                         0:10 = 01, dump B/E/F, 0:10 back to 00 (~5 min)
   python3 lancdump.py pagesel 0         put 0:10 back to 00 if dump-ext was cut off
   python3 lancdump.py diff A.bin B.bin  list the EEPROM bytes that differ between two dumps
   python3 lancdump.py selftest          run the logic against a fake camera (no hardware)
 
-Option: --port PORT (default: the only USB serial port present). Needs pyserial.
+Options: --port PORT (default: the only USB serial port present)
+         --model NAME (default trv950; see MODELS)   --pages 8,A-F (dump other pages)
+Needs pyserial.
 Files go to ./dumps/. Safety lives in the firmware (firmware/lanc_dumper/gate.h):
 nothing this script sends can make the board STORE or change data outside 0:10.
 """
@@ -21,13 +27,50 @@ import glob, os, random, sys, time
 READ, PAGE_UP, PAGE_DN, ADDR_UP, ADDR_DN = 'FF00', 'FF67', 'FF65', 'FF38', 'FF36'
 DATA_UP, DATA_DN = 'FF34', 'FF30'   # firmware allows them only on 0:10, 00 <-> 01
 NAV = {READ, PAGE_UP, PAGE_DN, ADDR_UP, ADDR_DN}
-# Service manual (DCR-TRV940/950, section 6): initialization resets 8, A-F, plus
-# 1B/1E/1F (visible while 0:10 = 01). The rest is RAM: 0 = switches, 1 = live sensor
-# readout, 2/3/5/6/7 = command registers, 4/9 undocumented. Only EEPROM is backed up.
-EEPROM_PAGES = (0x8, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF)
-EXT_PAGES = (0xB, 0xE, 0xF)
-ADDR_PAGES = {0x0, *EEPROM_PAGES}   # address +/- only here; the firmware enforces the same
+
+# Where things live, per model, from its service manual. Adding a model = adding an
+# entry here plus ADDR_PAGES in the sketch (page 0 + its EEPROM pages).
+# (page, address) of the first byte; diag = one (repaired by, block, detail) triplet each.
+MECHA = {'10': 'loading did not finish (LOAD)', '11': 'loading did not finish (UNLOAD)',
+         '20': 'T reel tape slack when unloading', '21': 'S reel winding fault (tape remaining)',
+         '22': 'T reel fault', '23': 'S reel fault', '24': 'T reel fault',
+         '30': 'capstan FG fault at start', '40': 'drum FG fault at start',
+         '42': 'drum FG fault while running'}
+MODELS = {
+    'trv950': dict(
+        name='DCR-TRV940/TRV940E/TRV950/TRV950E',
+        # EEPROM: 8, A-F, plus 1B/1E/1F while 0:10 = 01. RAM: 0 switches, 1 live sensor
+        # readout, 2/3/5/6/7 command registers, 4/9 undocumented.
+        eeprom=(0x8, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF), ext=(0xB, 0xE, 0xF), addr_pages=0xFD01,
+        hours=(0x7, 0xA7), first_on=(0x7, 0xC8), condensation=(0x7, 0xCB),
+        diag=[(0x7, a) for a in (0xB0, 0xB4, 0xB8, 0xBC, 0xC0, 0xC4)],   # 1st..5th, last
+        emergency=(0xC, 0xF4, 12), model_name=(0x8, 0x7A, 16), node_id=(0x8, 0x8C),
+        test_mode=(0xD, 0x10), page_select=(0x0, 0x10),
+        diag_codes={'C:04:00': 'non-standard battery', 'C:21:00': 'condensation',
+                    'C:22:00': 'video head dirty', 'E:20:00': 'EEPROM data error',
+                    'E:61:00': 'focus cannot initialize', 'E:61:10': 'zoom cannot initialize',
+                    'E:62:00': 'SteadyShot pitch sensor', 'E:62:01': 'SteadyShot yaw sensor',
+                    'E:91:01': 'flash charging fault',
+                    **{f'C:31:{k}': v for k, v in MECHA.items()},
+                    **{f'C:32:{k}': v + ' (cleared by power-cycling)' for k, v in MECHA.items()}}),
+}
+MODEL = MODELS['trv950']
 OUT_DIR = os.path.join(os.getcwd(), 'dumps')
+
+
+def mask_pages(mask):
+    return {p for p in range(16) if mask >> p & 1}
+
+
+def parse_pages(text):
+    """"8,A-F" -> (8, 10, 11, 12, 13, 14, 15)"""
+    pages = []
+    for part in text.split(','):
+        lo, _, hi = part.partition('-')
+        pages += range(int(lo, 16), int(hi or lo, 16) + 1)
+    if not pages or any(not 0 <= p < 16 for p in pages):
+        raise ValueError(text)
+    return tuple(pages)
 
 
 class Port:
@@ -78,6 +121,7 @@ class Lanc:
     def __init__(self, port, log=None):
         self.port, self.log = port, log
         self.reply = self.info_line = None
+        self.addr_pages = mask_pages(MODEL['addr_pages'])
 
     def line(self, timeout=2.0):
         line = self.port.readline(timeout)
@@ -113,6 +157,8 @@ class Lanc:
                 line = self.line(0.2)
                 if line and line.startswith('INFO lanc-dumper'):
                     self.info_line = line
+                    mask = line.partition('addrpages=')[2][:4]   # absent before v2: TRV950 map
+                    self.addr_pages = mask_pages(int(mask, 16) if mask else 0xFD01)
                     return line
         raise LancError('the board did not answer "?": is lanc_dumper flashed, right port?')
 
@@ -160,21 +206,45 @@ class Lanc:
         raise LancError(f'no stable {what} in the replies to FF00. Last frames:\n  '
                         + '\n  '.join(f.hex(' ').upper() for f in frames))
 
-    def goto(self, page, addr):
-        """Page +/- until on the page, then address +/-. Off pages 0/8/A-F only page +/-
-        and FF00 are sent (address +/- is one bit from data -/STORE, see gate.h)."""
-        if page not in ADDR_PAGES:
-            raise LancError(f'page {page:X}: address +/- is only allowed on pages 0, 8, A-F')
-        for _ in range(600):
+    def page_to(self, page):
+        for _ in range(40):
             p = self.read(1)[0]
-            if p != page:
-                self.cmd(PAGE_UP if p < page else PAGE_DN)
-                continue
+            if p == page:
+                return
+            self.cmd(PAGE_UP if p < page else PAGE_DN)
+        raise LancError(f'could not reach page {page:X}')
+
+    def goto(self, page, addr):
+        """Move the cursor to page:address. Address +/- only goes out on the sketch's
+        ADDR_PAGES (it is one bit from data -/STORE, see gate.h). Any other page is
+        reached by setting the address on the nearest ADDR_PAGES page and then only
+        stepping the page; the camera keeps the address, which is checked."""
+        if page not in self.addr_pages:
+            if not self.addr_pages:
+                raise LancError('the sketch allows address +/- on no page')
+            self.goto(min(self.addr_pages, key=lambda b: (abs(b - page), b)), addr)
+            self.page_to(page)
+            p, a = self.read(2)[:2]
+            if (p, a) != (page, addr):
+                raise LancError(f'page {p:X} shows address {a:02X}, not {addr:02X}: this camera '
+                                f'does not keep the address across pages, so {page:X}:{addr:02X} '
+                                'cannot be reached without address +/- there (refused)')
+            return
+        for _ in range(600):
+            self.page_to(page)
             a = self.read(2)[1]
             if a == addr:
                 return
             self.cmd(ADDR_UP if (addr - a) % 256 < 128 else ADDR_DN)
         raise LancError(f'could not reach page {page:X} address {addr:02X}')
+
+    def peek(self, page, addr, n=1):
+        """n cells from page:address on; None for a cell whose data keeps changing."""
+        out = []
+        for a in range(addr, addr + n):
+            self.goto(page, a % 256)
+            out.append(self.read_cell(page, a % 256))
+        return out
 
     def read_cell(self, page, addr):
         """Data at page:address, confirmed by two identical replies, or None if it keeps changing."""
@@ -189,9 +259,10 @@ class Lanc:
             return self.read_cell(page, addr)
         return d
 
-    def read_all(self, label='', pages=EEPROM_PAGES):
+    def read_all(self, label='', pages=None):
         """Pages into a 4096-byte image (index = page * 256 + address; others stay 0).
         Cells whose data never settles are returned in `live`."""
+        pages = pages or MODEL['eeprom']
         mem, live, t0 = bytearray(4096), set(), time.monotonic()
         for n, page in enumerate(pages, 1):
             self.goto(page, 0)
@@ -209,7 +280,8 @@ class Lanc:
         return mem, live
 
 
-def dump(r, out_dir=OUT_DIR, pages=EEPROM_PAGES, name='eeprom', prefix=''):
+def dump(r, out_dir=OUT_DIR, pages=None, name='eeprom', prefix=''):
+    pages = pages or MODEL['eeprom']
     a, live_a = r.read_all('pass 1/2', pages)
     b, live_b = r.read_all('pass 2/2', pages)
     unstable = {}   # index -> every value seen
@@ -277,7 +349,7 @@ def dump_ext(r, out_dir=OUT_DIR):
                         'Set it to 1 and flash again to read 1B/1E/1F.')
     set_page_select(r, 1)
     try:
-        got, unstable = dump(r, out_dir, EXT_PAGES, 'eeprom-1B1E1F', prefix='1')
+        got, unstable = dump(r, out_dir, MODEL['ext'], 'eeprom-1B1E1F', prefix='1')
     finally:
         try:
             set_page_select(r, 0)
@@ -288,7 +360,7 @@ def dump_ext(r, out_dir=OUT_DIR):
     main = sorted(glob.glob(os.path.join(out_dir, 'eeprom-2*.bin')))
     if main:   # if 1B/1E/1F equal B/E/F, the switch did nothing
         old = open(main[-1], 'rb').read()
-        n = sum(got[i] != old[i] for p in EXT_PAGES for i in range(p * 256, p * 256 + 256))
+        n = sum(got[i] != old[i] for p in MODEL['ext'] for i in range(p * 256, p * 256 + 256))
         print(f'{n} of 768 bytes differ from B/E/F in {os.path.basename(main[-1])}'
               + ('  <-- IDENTICAL: 0:10 probably did not switch the pages' if n == 0 else ''))
     return got, unstable
@@ -299,16 +371,85 @@ def diff(path_a, path_b):
     if len(a) != 4096 or len(b) != 4096:
         sys.exit('both files must be 4096-byte dumps')
     rows = [f'page {i >> 8:X}  addr {i & 0xFF:02X}   {a[i]:02X} -> {b[i]:02X}'
-            for p in EEPROM_PAGES for i in range(p * 256, p * 256 + 256) if a[i] != b[i]]
+            for p in MODEL['eeprom'] for i in range(p * 256, p * 256 + 256) if a[i] != b[i]]
     print('\n'.join(rows) if rows else 'identical')
     print(f'{len(rows)} bytes differ')
+
+
+def bcd(b):
+    return None if b is None or b >> 4 > 9 or b & 15 > 9 else (b >> 4) * 10 + (b & 15)
+
+
+def bcd_date(cells):
+    if cells == [0, 0, 0]:
+        return 'not recorded'
+    y, m, d = map(bcd, cells)
+    if None in (y, m, d):
+        return 'unreadable: ' + ' '.join('--' if c is None else f'{c:02X}' for c in cells)
+    return f'{2000 + y if y < 70 else 1900 + y}-{m:02d}-{d:02d}'
+
+
+def diag_code(cells):
+    """(repaired by, block, detail) -> "C:21:00", or None for an empty slot."""
+    if None in cells:
+        return 'unreadable'
+    if cells == [0, 0, 0]:
+        return None
+    who = {1: 'C', 3: 'E'}.get(cells[0], f'?{cells[0]:02X}')
+    return f'{who}:{cells[1]:02X}:{cells[2]:02X}'
+
+
+def stats(r, m=None):
+    """Usage records, as text lines. They survive removal of the clock battery."""
+    m = m or MODEL
+    if 'hours' not in m:
+        raise LancError(f'no usage-record addresses known for {m["name"]}')
+    h = list(map(bcd, r.peek(*m['hours'], 3)))
+    lines = [f'drum hours:           ' +
+             (f'{h[0] * 10000 + h[1] * 100 + h[2]} h' if None not in h else 'unreadable')]
+    lines.append(f'first power-on:       {bcd_date(r.peek(*m["first_on"], 3))}')
+    lines.append(f'last condensation:    {bcd_date(r.peek(*m["condensation"], 3))}')
+    names = ['1st', '2nd', '3rd', '4th', '5th', 'last']
+    codes = [(n, diag_code(r.peek(p, a, 3))) for n, (p, a) in zip(names, m['diag'])]
+    codes = [(n, c) for n, c in codes if c]
+    lines.append('error history:        ' + ('none' if not codes else ''))
+    for n, c in codes:
+        lines.append(f'  {n:>4}  {c}  {m["diag_codes"].get(c, "")}')
+    if 'emergency' in m:
+        p, a, n = m['emergency']
+        cells = r.peek(p, a, n)
+        lines.append(f'emergency memory {p:X}:{a:02X}: ' +
+                     ' '.join('--' if c is None else f'{c:02X}' for c in cells))
+    return lines
+
+
+def specs(r, m=None):
+    m = m or MODEL
+    p, a, n = m['model_name']
+    name = bytearray()
+    for c in r.peek(p, a, n):
+        if not c:
+            break
+        name.append(c)
+    nid = r.peek(*m['node_id'], 8)
+    lines = [f'model profile:        {m["name"]}',
+             f'model name (EEPROM):  {name.decode("ascii", "replace") or "empty"}',
+             'i.LINK node ID:       ' + ' '.join('--' if c is None else f'{c:02X}' for c in nid)
+             + ('   (company 080046 = Sony; unique to this camera)' if nid[:3] == [8, 0, 0x46] else '')]
+    t = r.peek(*m['test_mode'])[0]
+    lines.append(f'test mode {m["test_mode"][0]:X}:{m["test_mode"][1]:02X}:       '
+                 + ('off (00)' if t == 0 else f'{t:02X}  <-- not 00: the camera is in a service test mode'))
+    s = r.peek(*m['page_select'])[0]
+    lines.append(f'page select {m["page_select"][0]:X}:{m["page_select"][1]:02X}:     '
+                 + ('00' if s == 0 else f'{s:02X}  <-- should be 00 (lancdump.py pagesel 0)'))
+    return lines
 
 
 class FakePort:
     """Sketch + camera stand-in for selftest: the gate's rules, 4-frame repeats, live
     pages, line noise. Records anything the real gate would refuse."""
-    def __init__(self, seed=1, pagesel=True):
-        self.rng, self.pagesel = random.Random(seed), pagesel
+    def __init__(self, seed=1, pagesel=True, keeps_addr=True):
+        self.rng, self.pagesel, self.keeps_addr = random.Random(seed), pagesel, keeps_addr
         self.mem = bytearray(self.rng.randrange(256) for _ in range(4096))
         self.mem[0x010] = 0                                               # 0:10 page select
         self.alt = bytes(self.rng.randrange(256) for _ in range(4096))  # 1B/1E/1F
@@ -322,13 +463,14 @@ class FakePort:
         code = s.strip().upper()
         self.sent.append(code)
         if code == '?':
-            self.out.append(f'INFO lanc-dumper v1 pagesel={"on" if self.pagesel else "off"}')
+            self.out.append(f'INFO lanc-dumper v2 pagesel={"on" if self.pagesel else "off"}'
+                            f' addrpages={MODEL["addr_pages"]:04X}')
             return
         if self.repeats:
             self.out.append('ERR busy')
             return
         ok = code in (READ, PAGE_UP, PAGE_DN) or \
-            (code in (ADDR_UP, ADDR_DN) and self.page in ADDR_PAGES) or \
+            (code in (ADDR_UP, ADDR_DN) and self.page in mask_pages(MODEL['addr_pages'])) or \
             (code in (DATA_UP, DATA_DN) and self.pagesel and
              (self.page, self.addr, self.mem[0x010]) == (0, 0x10, 0 if code == DATA_UP else 1))
         if not ok:
@@ -351,13 +493,15 @@ class FakePort:
             if self.repeats == 1:   # acts on the 3rd frame, like a real camera
                 if self.code in (PAGE_UP, PAGE_DN):
                     self.page = (self.page + (1 if self.code == PAGE_UP else -1)) % 16
+                    if not self.keeps_addr:
+                        self.addr = 0
                 elif self.code in (ADDR_UP, ADDR_DN):
                     self.addr = (self.addr + (1 if self.code == ADDR_UP else -1)) % 256
                 elif self.code in (DATA_UP, DATA_DN):
                     self.data_cmds.append(self.code)
                     self.mem[0x010] += 1 if self.code == DATA_UP else -1
         f[5] = 0xF0
-        src = self.alt if self.mem[0x010] == 1 and self.page in EXT_PAGES else self.mem
+        src = self.alt if self.mem[0x010] == 1 and self.page in MODEL['ext'] else self.mem
         f[4], f[6], f[7] = self.page << 4, self.addr, src[self.page * 256 + self.addr]
         if self.page == 1:   # live sensor readout where address and data would be
             f[6], f[7] = self.rng.randrange(256), self.rng.randrange(256)
@@ -372,22 +516,40 @@ def selftest():
     import tempfile
     fake = FakePort()
     fake.page, fake.addr = 2, 0x68   # camera starts on a live command-register page
+    mem = fake.mem
+    mem[0x7A7:0x7AA] = bytes([0x00, 0x12, 0x34])                      # 1234 drum hours
+    mem[0x7C8:0x7CE] = bytes([0x02, 0x08, 0x15, 0, 0, 0])             # first on, no condensation
+    mem[0x7B0:0x7C8] = bytes(24)
+    mem[0x7B0:0x7B3], mem[0x7C4:0x7C7] = b'\x01\x21\x00', b'\x03\x20\x00'
+    mem[0x87A:0x88A] = b'DCR-TRV950\0\0\0\0\0\0'
+    mem[0x88C:0x894] = bytes([0x08, 0x00, 0x46, 0x01, 0x02, 0xAA, 0xBB, 0xCC])
+    mem[0xD10] = 0
     r = Lanc(fake)
-    assert 'pagesel=on' in r.info()
+    assert 'pagesel=on' in r.info() and r.addr_pages == {0, 8, 10, 11, 12, 13, 14, 15}
+    out = '\n'.join(stats(r))
+    for want in ('1234 h', '2002-08-15', 'last condensation:    not recorded',
+                 '1st  C:21:00  condensation', 'last  E:20:00  EEPROM data error'):
+        assert want in out, (want, out)
+    assert out.count(':00  ') == 2, out   # empty slots are left out
+    out = '\n'.join(specs(r))
+    assert 'DCR-TRV950' in out and '08 00 46 01 02 AA BB CC' in out and 'off (00)' in out, out
+    assert r.peek(0x7, 0xA8, 2) == [0x12, 0x34] and r.read()[:2] == (0x7, 0xA9)
+    assert not fake.refused, f'stats sent something the gate refuses: {fake.refused}'
+    assert parse_pages('8,A-F') == MODEL['eeprom']
     r.goto(0xC, 0xF4)
     assert r.read()[:2] == (0xC, 0xF4)
     with tempfile.TemporaryDirectory() as d:
         got, unstable = dump(r, d)
         assert 'UNSTABLE page D addr 40' in open(glob.glob(d + '/*.txt')[0]).read()
     assert set(unstable) == fake.live, unstable
-    for p in EEPROM_PAGES:
+    for p in MODEL['eeprom']:
         for i in range(p * 256, p * 256 + 256):
             assert i in fake.live or got[i] == fake.mem[i], f'dump differs at {i:03X}'
     with tempfile.TemporaryDirectory() as d:
         got, unstable = dump_ext(r, d)
     assert not unstable and fake.mem[0x010] == 0, 'dump-ext left 0:10 set'
     assert fake.data_cmds == [DATA_UP, DATA_DN], fake.data_cmds
-    for p in EXT_PAGES:
+    for p in MODEL['ext']:
         assert got[p * 256:(p + 1) * 256] == fake.alt[p * 256:(p + 1) * 256], f'1{p:X} wrong'
     fake.mem[0x010] = 2   # unexpected value: must not touch it
     try:
@@ -395,13 +557,17 @@ def selftest():
         raise AssertionError('0:10 = 02 was touched')
     except LancError as e:
         assert 'not touching' in str(e) and len(fake.data_cmds) == 2
-    for page in (1, 2, 7):
-        try:
-            r.goto(page, 0)
-            raise AssertionError(f'goto page {page} was allowed')
-        except LancError as e:
-            assert 'only allowed' in str(e)
+    r.goto(0x2, 0x05)   # a live command page: reached by paging only, address checked
+    assert r.read(2)[:2] == (0x2, 0x05)
     assert not fake.refused, f'script sent something the gate refuses: {fake.refused}'
+    other = FakePort(keeps_addr=False)   # a camera that resets the address on page change
+    o = Lanc(other)
+    o.info()
+    try:
+        stats(o)
+        raise AssertionError('stats ran although the address was not kept')
+    except LancError as e:
+        assert 'does not keep the address' in str(e) and not other.refused
     ro = Lanc(FakePort(pagesel=False))   # strictly read-only sketch: dump-ext refuses up front
     ro.info()
     try:
@@ -420,13 +586,30 @@ def main():
         i = args.index('--port')
         port = args[i + 1]
         del args[i:i + 2]
+    global MODEL
+    pages = None
+    for opt in ('--model', '--pages'):
+        if opt in args:
+            i = args.index(opt)
+            val = args[i + 1] if i + 1 < len(args) else ''
+            del args[i:i + 2]
+            if opt == '--model':
+                if val not in MODELS:
+                    sys.exit(f'--model: one of {", ".join(MODELS)}')
+                MODEL = MODELS[val]
+            else:
+                try:
+                    pages = parse_pages(val)
+                except ValueError:
+                    sys.exit('--pages: like 8,A-F')
     mode = args[0] if args else ''
     if mode == 'selftest':
         return selftest()
     if mode == 'diff' and len(args) == 3:
         return diff(args[1], args[2])
-    if mode not in ('info', 'monitor', 'read', 'goto', 'dump', 'dump-ext', 'pagesel') or \
-            (mode == 'goto' and len(args) != 3) or \
+    if mode not in ('info', 'monitor', 'read', 'goto', 'peek', 'stats', 'specs', 'dump',
+                    'dump-ext', 'pagesel') or \
+            (mode == 'goto' and len(args) != 3) or (mode == 'peek' and len(args) not in (3, 4)) or \
             (mode == 'pagesel' and (len(args) != 2 or args[1] not in ('0', '1'))):
         sys.exit(__doc__)
     try:
@@ -438,6 +621,10 @@ def main():
     r = Lanc(Port(port or find_port()), log)
     try:
         print(r.info())
+        if mask_pages(MODEL['addr_pages']) != r.addr_pages:
+            print(f'note: the sketch allows address +/- on pages '
+                  f'{",".join(f"{p:X}" for p in sorted(r.addr_pages))}, the model profile '
+                  'expects others: check ADDR_PAGES in the sketch', file=sys.stderr)
         if mode == 'monitor':
             print('B0 B1 B2 B3 B4 B5 B6 B7   (Ctrl-C to stop)')
             while True:
@@ -450,8 +637,16 @@ def main():
             r.goto(int(args[1], 16), int(args[2], 16))
             p, a, d = r.read()
             print(f'page {p:X}  address {a:02X}  data {d:02X}')
+        elif mode == 'peek':
+            page, addr = int(args[1], 16), int(args[2], 16)
+            for i, d in enumerate(r.peek(page, addr, int(args[3]) if len(args) == 4 else 1)):
+                print(f'{page:X}:{(addr + i) % 256:02X}  ' + ('live' if d is None else f'{d:02X}'))
+        elif mode == 'stats':
+            print('\n'.join(stats(r)))
+        elif mode == 'specs':
+            print('\n'.join(specs(r)))
         elif mode == 'dump':
-            dump(r)
+            dump(r, pages=pages)
         elif mode == 'dump-ext':
             dump_ext(r)
         elif mode == 'pagesel':

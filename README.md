@@ -1,8 +1,14 @@
 # lanc-eeprom-dumper
 
-Back up the adjustment EEPROM of a Sony camcorder over its LANC jack, using an Arduino
-(or similar board) as Sony's RM-95 service remote. **Read-only:** the firmware cannot
-store anything to the camera.
+Read a Sony camcorder's service memory over its LANC jack, using an Arduino (or similar
+board) as Sony's RM-95 service remote:
+
+- **back up the adjustment EEPROM** (factory calibration), verified by two passes
+- **usage records:** drum hours, first power-on date, last condensation, error history
+- **model info:** model name, i.LINK node ID, test-mode state
+- **any cell** with `peek`, and `diff` two dumps
+
+**Read-only:** the firmware cannot store anything to the camera.
 
 **Tested** on a DCR-TRV950 (Japanese model) with an STM32F4 Discovery board; dumps match
 an earlier backup byte for byte. **Compiles** for Arduino Uno, Nano, Leonardo/Pro Micro,
@@ -17,7 +23,10 @@ script:
 - Only read (FF00), page + / - and address + / - are sent. STORE, data + / - and normal
   remote buttons are refused; there is no code to store anything.
 - Address + / - is only sent once the camera has confirmed it is on a safe page
-  (0, 8, A-F), since those codes are one bit away from data change and STORE.
+  (`ADDR_PAGES` in the sketch: page 0 and the EEPROM pages, 0, 8, A-F on the TRV950),
+  since those codes are one bit away from data change and STORE. Other pages (such as
+  the usage records on page 7) are read by setting the address on a safe page and then
+  stepping only the page; the script checks the camera kept the address.
 - Every sent bit is read back; a mismatch stops at once ("COLLISION").
 - A watchdog reset releases the line if the firmware ever hangs.
 - Optional, off by default: `ALLOW_PAGE_SELECT = 1` allows toggling the RAM switch at
@@ -58,7 +67,7 @@ Before connecting the board, plug into the camera, switch it on, and measure dat
 ground: a few volts positive is right; above ~6 V means data touches the ring, stop.
 Connect ground first, then data. The board LED blinks while LANC frames arrive.
 
-## Flash and dump
+## Flash and run
 
 Open `firmware/lanc_dumper/lanc_dumper.ino` in the Arduino IDE, set `LANC_PIN` if needed,
 and upload. Then:
@@ -67,7 +76,10 @@ and upload. Then:
 python3 -m pip install pyserial
 python3 host/lancdump.py info       # check the board answers
 python3 host/lancdump.py monitor    # wiring test, sends nothing (Ctrl-C)
-python3 host/lancdump.py dump       # pages 8, A-F, two passes compared (~12 min)
+python3 host/lancdump.py stats      # drum hours, dates, error history (~1 min)
+python3 host/lancdump.py specs      # model name, i.LINK ID, test mode
+python3 host/lancdump.py peek 7 A7 3  # any cells: page, address, count
+python3 host/lancdump.py dump       # EEPROM pages 8, A-F, two passes compared (~12 min)
 python3 host/lancdump.py dump-ext   # 1B/1E/1F, needs ALLOW_PAGE_SELECT = 1
 python3 host/lancdump.py pagesel 0  # only if dump-ext was cut off
 python3 host/lancdump.py diff a.bin b.bin
@@ -78,18 +90,42 @@ Run the camera on AC power in VTR/PLAY mode and don't touch it during the dump. 
 `.bin` (byte = page × 256 + address), a readable `.txt` and a raw log. Power-cycle the
 camera when done.
 
-## Memory map (DCR-TRV940/TRV950 service manual, section 6)
+Example `stats` output (from the simulator in `selftest`):
 
-| Page | Contents | Dumped |
+```
+drum hours:           1234 h
+first power-on:       2002-08-15
+last condensation:    not recorded
+error history:
+   1st  C:21:00  condensation
+  last  E:20:00  EEPROM data error
+```
+
+## Models
+
+Addresses come from the model's service manual (section "Service mode"):
+
+| Model | Profile | Status |
+|---|---|---|
+| DCR-TRV940/TRV940E/TRV950/TRV950E | `trv950` (default) | tested |
+
+DCR-TRV940/TRV950 memory map:
+
+| Page | Contents | Read by |
 |---|---|---|
 | 8, A-F | EEPROM: adjustment data | `dump` |
 | 1B, 1E, 1F | EEPROM, shown as B/E/F while 0:10 = 01 | `dump-ext` |
-| 0, 1, 2-7, 9 | switches, live values, registers | no |
+| 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats` |
+| 0, 1, 2-6, 9 | switches, live values, registers | `peek` only |
+
+**Another model:** look up its EEPROM pages and service-mode records, set `ADDR_PAGES`
+in the sketch (bit n = page n; only page 0 and EEPROM pages, never a register page),
+and add an entry to `MODELS` in `lancdump.py`. `dump --pages 8,A-F` works without one.
 
 ## Sharing a dump
 
-Send the `.bin` and `.txt` with the exact model and region. The EEPROM may hold the
-serial number, so share it only with people you trust.
+Send the `.bin` and `.txt` with the exact model and region. The EEPROM holds the
+camera's i.LINK ID (unique per camera), so share it only with people you trust.
 
 **Wanted:** dumps from US, Canadian or general-export (E) DCR-TRV950s; TRV940s and PAL TRV950Es help too. Please [open an issue](../../issues/new?template=eeprom-dump.yml).
 
