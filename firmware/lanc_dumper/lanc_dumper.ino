@@ -3,7 +3,7 @@
  * READ-ONLY: see gate.h for the only commands that can reach the camera.
  *
  * Talks to host/lancdump.py over USB serial (115200), one line each way:
- *   PC -> board:  "?"     -> "INFO lanc-dumper v2 pagesel=off addrpages=FD01"
+ *   PC -> board:  "?"     -> "INFO lanc-dumper v3 pagesel=on addrpages=FD01 records=7A7"
  *                 "FF38"  -> "OK FF38" (sent for 4 frames) or "ERR FF38 <reason>"
  *   board -> PC:  every LANC frame as 16 hex digits, "NOLANC" (once a second
  *                 while there is no signal), "COLLISION ..." (read-back mismatch)
@@ -44,6 +44,16 @@
 #define ADDR_PAGES GATE_ADDR_PAGES_TRV950
 #endif
 
+/* Usage records on a command-register page (see gate.h): the cursor may move there
+ * only between 00 and RECORDS_LO going down through FF, never onto 01..RECORDS_LO-1.
+ * RECORDS_PAGE 0xFF = off. Default: DCR-TRV940/TRV950, page 7 from A7. */
+#ifndef RECORDS_PAGE
+#define RECORDS_PAGE GATE_REC_PAGE_TRV950
+#endif
+#ifndef RECORDS_LO
+#define RECORDS_LO GATE_REC_LO_TRV950
+#endif
+
 /* 1 = allow the page-select switch 0:10 (00 <-> 01, RAM, never stored). The host only
  * uses it when asked ("dump full", "dump-ext", "pagesel") to read EEPROM pages
  * 1B/1E/1F, and always sets it back. Nothing else can ever change.
@@ -53,7 +63,7 @@
 #endif
 /* ------------------------------------------------------------------------------ */
 
-#define FW_VERSION  2
+#define FW_VERSION  3
 #define CMD_REPEATS 4         /* frames per command; the camera acts after 3-4 */
 
 #if defined(__AVR__)
@@ -73,6 +83,7 @@
 #endif
 
 static gate_state cam;
+static const gate_cfg cfg = {ADDR_PAGES, RECORDS_PAGE, RECORDS_LO, ALLOW_PAGE_SELECT};
 static uint8_t cmd[2];
 static int repeats;
 
@@ -140,13 +151,18 @@ static void handle_line(const char *line)
         Serial.print(ALLOW_PAGE_SELECT ? F(" pagesel=on") : F(" pagesel=off"));
         char mask[24];
         snprintf(mask, sizeof mask, " addrpages=%04X", (unsigned)(ADDR_PAGES & 0xFFFF));
-        Serial.println(mask);
+        Serial.print(mask);
+        if (RECORDS_PAGE < 16) {
+            snprintf(mask, sizeof mask, " records=%X%02X", (unsigned)RECORDS_PAGE, (unsigned)RECORDS_LO);
+            Serial.print(mask);
+        }
+        Serial.println();
     } else if (!gate_parse_cmd(line, c)) {
         Serial.println(F("ERR bad line"));
     } else if (repeats > 0) {
         Serial.println(F("ERR busy"));   /* never cut a command short */
     } else {
-        const char *why = gate_check(&cam, c, millis(), ADDR_PAGES, ALLOW_PAGE_SELECT);
+        const char *why = gate_check(&cam, c, millis(), &cfg);
         char msg[16];
         snprintf(msg, sizeof msg, "%02X%02X", c[0], c[1]);
         if (why) {

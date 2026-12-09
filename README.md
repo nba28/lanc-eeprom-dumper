@@ -27,9 +27,11 @@ script:
   remote buttons are refused; there is no code to store anything.
 - Address + / - is only sent once the camera has confirmed it is on a safe page
   (`ADDR_PAGES` in the sketch: page 0 and the EEPROM pages, 0, 8, A-F on the TRV950),
-  since those codes are one bit away from data change and STORE. Other pages are read
-  by setting the address on a safe page and then stepping only the page, if the camera
-  keeps the address (checked; the DCR-TRV950 does not, it shows address 00).
+  since those codes are one bit away from data change and STORE.
+- Usage records sit on a command-register page (TRV950: page 7). Entering it puts the
+  cursor at 00; the firmware then only lets it go down through FF to the records
+  (A7 and up) and move within them, so it never reaches 01-A6, where the registers
+  that start initialization and set NTSC/PAL live. (`RECORDS_PAGE`, `RECORDS_LO`.)
 - Every sent bit is read back; a mismatch stops at once ("COLLISION").
 - A watchdog reset releases the line if the firmware ever hangs.
 - `ALLOW_PAGE_SELECT = 1` (default) allows one RAM switch, 0:10, to step between 00 and
@@ -122,18 +124,12 @@ DCR-TRV940/TRV950 memory map:
 |---|---|---|
 | 8, A-F | EEPROM: adjustment data | `dump` |
 | 1B, 1E, 1F | EEPROM, shown as B/E/F while 0:10 = 01 | `dump full` |
-| 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats`, `dump`, see below |
+| 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats`, `dump` |
 | 0, 1, 2-6, 9 | switches, live values, registers | `peek` only |
 
-**Usage records on the DCR-TRV950:** page 7 is a command-register page and the camera
-resets the address when the page changes, so `stats` refuses there. Reading them means
-moving the address on page 7 itself, as Sony's own service remote does: set
-`ADDR_PAGES` to `0xFD81` in the sketch (adds page 7) for that one read, at your own risk, then
-flash the default again. The firmware still never sends STORE, and checks every bit.
-
 **Another model:** look up its EEPROM pages and service-mode records, set `ADDR_PAGES`
-in the sketch (bit n = page n; only page 0 and EEPROM pages, never a register page),
-and add an entry to `MODELS` in `lancdump.py`. `dump --pages 8,A-F` works without one.
+(bit n = page n; only page 0 and EEPROM pages, never a register page) and
+`RECORDS_PAGE`/`RECORDS_LO` in the sketch, and add an entry to `MODELS` in `lancdump.py`. `dump --pages 8,A-F` works without one.
 
 ## Sharing a dump
 

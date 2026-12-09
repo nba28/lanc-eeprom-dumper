@@ -126,6 +126,7 @@ class Lanc:
         self.port, self.log = port, log
         self.reply = self.info_line = None
         self.addr_pages = mask_pages(MODEL['addr_pages'])
+        self.records = None   # (page, lowest address) of the firmware's records window
 
     def line(self, timeout=2.0):
         line = self.port.readline(timeout)
@@ -163,6 +164,8 @@ class Lanc:
                     self.info_line = line
                     mask = line.partition('addrpages=')[2][:4]   # absent before v2: TRV950 map
                     self.addr_pages = mask_pages(int(mask, 16) if mask else 0xFD01)
+                    rec = line.partition('records=')[2][:3]      # v3+
+                    self.records = (int(rec[0], 16), int(rec[1:], 16)) if rec else None
                     return line
         raise LancError('the board did not answer "?": is lanc_dumper flashed, right port?')
 
@@ -223,6 +226,9 @@ class Lanc:
         ADDR_PAGES (it is one bit from data -/STORE, see gate.h). Any other page is
         reached by setting the address on the nearest ADDR_PAGES page and then only
         stepping the page; the camera keeps the address, which is checked."""
+        rec = self.records
+        if page not in self.addr_pages and rec and page == rec[0] and (addr == 0 or addr >= rec[1]):
+            return self.goto_records(page, addr, rec[1])
         if page not in self.addr_pages:
             if not self.addr_pages:
                 raise LancError('the sketch allows address +/- on no page')
@@ -242,6 +248,21 @@ class Lanc:
             if a == addr:
                 return
             self.cmd(ADDR_UP if (addr - a) % 256 < 128 else ADDR_DN)
+        raise LancError(f'could not reach page {page:X} address {addr:02X}')
+
+    def goto_records(self, page, addr, lo):
+        """The records window on a command-register page (see gate.h): entering the page
+        puts the cursor at 00; it goes down through FF to `lo` and moves only within
+        00 / lo..FF, which the firmware enforces as well."""
+        for _ in range(600):
+            self.page_to(page)
+            a = self.read(2)[1]
+            if a == addr:
+                return
+            if a != 0 and a < lo:
+                raise LancError(f'cursor at {page:X}:{a:02X}, outside the records window: stopped')
+            down = a == 0 or (addr != 0 and a > addr)
+            self.cmd(ADDR_DN if down else ADDR_UP)
         raise LancError(f'could not reach page {page:X} address {addr:02X}')
 
     def peek(self, page, addr, n=1):
@@ -530,8 +551,10 @@ def specs(r, m=None):
 class FakePort:
     """Sketch + camera stand-in for selftest: the gate's rules, 4-frame repeats, live
     pages, line noise. Records anything the real gate would refuse."""
-    def __init__(self, seed=1, pagesel=True, keeps_addr=True):
+    def __init__(self, seed=1, pagesel=True, keeps_addr=False, records=(0x7, 0xA7)):
+        # keeps_addr=False: like the DCR-TRV950, a page change puts the address at 00
         self.rng, self.pagesel, self.keeps_addr = random.Random(seed), pagesel, keeps_addr
+        self.records, self.visited = records, set()   # every page:address the cursor was on
         self.mem = bytearray(self.rng.randrange(256) for _ in range(4096))
         self.mem[0x010] = 0                                               # 0:10 page select
         self.alt = bytes(self.rng.randrange(256) for _ in range(4096))  # 1B/1E/1F
@@ -545,14 +568,18 @@ class FakePort:
         code = s.strip().upper()
         self.sent.append(code)
         if code == '?':
-            self.out.append(f'INFO lanc-dumper v2 pagesel={"on" if self.pagesel else "off"}'
-                            f' addrpages={MODEL["addr_pages"]:04X}')
+            self.out.append(f'INFO lanc-dumper v3 pagesel={"on" if self.pagesel else "off"}'
+                            f' addrpages={MODEL["addr_pages"]:04X}' +
+                            (f' records={self.records[0]:X}{self.records[1]:02X}' if self.records else ''))
             return
         if self.repeats:
             self.out.append('ERR busy')
             return
         ok = code in (READ, PAGE_UP, PAGE_DN) or \
             (code in (ADDR_UP, ADDR_DN) and self.page in mask_pages(MODEL['addr_pages'])) or \
+            (self.records and self.page == self.records[0] and (
+                (code == ADDR_DN and (self.addr == 0 or self.addr > self.records[1])) or
+                (code == ADDR_UP and self.addr >= self.records[1]))) or \
             (code in (DATA_UP, DATA_DN) and self.pagesel and
              (self.page, self.addr, self.mem[0x010]) == (0, 0x10, 0 if code == DATA_UP else 1))
         if not ok:
@@ -583,6 +610,7 @@ class FakePort:
                     self.data_cmds.append(self.code)
                     self.mem[0x010] += 1 if self.code == DATA_UP else -1
         f[5] = 0xF0
+        self.visited.add(self.page * 256 + self.addr)
         src = self.alt if self.mem[0x010] == 1 and self.page in MODEL['ext'] else self.mem
         f[4], f[6], f[7] = self.page << 4, self.addr, src[self.page * 256 + self.addr]
         if self.page == 1:   # live sensor readout where address and data would be
@@ -617,6 +645,7 @@ def selftest():
     assert 'DCR-TRV950' in out and '08 00 46 01 02 AA BB CC' in out and 'off (00)' in out, out
     assert r.peek(0x7, 0xA8, 2) == [0x12, 0x34] and r.read()[:2] == (0x7, 0xA9)
     assert not fake.refused, f'stats sent something the gate refuses: {fake.refused}'
+    assert not fake.visited & set(range(0x701, 0x7A7)), 'cursor went onto 7:01-7:A6'
     assert parse_pages('8,A-F') == MODEL['eeprom']
     r.goto(0xC, 0xF4)
     assert r.read()[:2] == (0xC, 0xF4)
@@ -648,10 +677,14 @@ def selftest():
         raise AssertionError('0:10 = 02 was touched')
     except LancError as e:
         assert 'not touching' in str(e) and len(fake.data_cmds) == 2
-    r.goto(0x2, 0x05)   # a live command page: reached by paging only, address checked
-    assert r.read(2)[:2] == (0x2, 0x05)
     assert not fake.refused, f'script sent something the gate refuses: {fake.refused}'
-    other = FakePort(keeps_addr=False)   # a camera that resets the address on page change
+    assert not fake.visited & set(range(0x701, 0x7A7)), 'cursor went onto 7:01-7:A6'
+    keeper = FakePort(keeps_addr=True, records=None)   # a camera that keeps the address
+    k = Lanc(keeper)
+    k.info()
+    k.goto(0x2, 0x05)   # a live command page: reached by paging only, address checked
+    assert k.read(2)[:2] == (0x2, 0x05) and not keeper.refused, keeper.refused
+    other = FakePort(records=None)   # resets the address, and no records window: refuse
     o = Lanc(other)
     o.info()
     try:

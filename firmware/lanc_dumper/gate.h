@@ -69,6 +69,24 @@ static bool gate_addr_page(uint8_t page, uint16_t addr_pages)
     return page < 16 && (addr_pages >> page & 1);
 }
 
+/* Usage records on a command-register page (DCR-TRV940/950: page 7, A7-CD). The
+ * camera puts the cursor at address 00 when it enters a page, and 00-03 there are
+ * the registers that matter (initialization triggers, NTSC/PAL). So on rec_page the
+ * cursor may only travel 00 -> FF -> ... -> rec_lo and back: address - from 00 or
+ * from above rec_lo, address + from rec_lo or above (FF + 1 = 00). It never reaches
+ * 01 .. rec_lo - 1. rec_page = 0xFF: off. */
+#define GATE_REC_PAGE_TRV950 0x7
+#define GATE_REC_LO_TRV950   0xA7
+
+static bool gate_records_move(const gate_state *s, uint8_t key, uint8_t rec_page, uint8_t rec_lo)
+{
+    if (s->page != rec_page || rec_lo == 0)
+        return false;
+    if (key == 0x36) return s->addr == 0x00 || s->addr > rec_lo;
+    if (key == 0x38) return s->addr >= rec_lo;
+    return false;
+}
+
 /* Optional (allow_page_select): the page-select switch 0:10, 00 <-> 01, which
  * makes pages B/E/F show 1B/1E/1F. It's a RAM switch (no STORE needed), changed
  * one step at a time and only from a fresh, stable reading of exactly 0:10 = 00
@@ -81,8 +99,14 @@ static bool gate_page_select(const gate_state *s, uint8_t key, uint32_t now_ms)
 
 /* NULL = the command may be sent, otherwise the reason it is refused.
  * Accepting anything other than FF00 forgets the position until new replies. */
+typedef struct {
+    uint16_t addr_pages;     /* bit n: address +/- allowed on page n */
+    uint8_t rec_page, rec_lo;
+    bool page_select;        /* 0:10, 00 <-> 01 */
+} gate_cfg;
+
 static const char *gate_check(gate_state *s, const uint8_t cmd[2], uint32_t now_ms,
-                              uint16_t addr_pages, bool allow_page_select)
+                              const gate_cfg *cfg)
 {
     const char *why = 0;
     uint8_t k = cmd[1];
@@ -91,10 +115,11 @@ static const char *gate_check(gate_state *s, const uint8_t cmd[2], uint32_t now_
     else if (k == 0x00 || k == 0x67 || k == 0x65)
         why = 0;
     else if (k == 0x38 || k == 0x36)
-        why = gate_fresh(s, now_ms) && gate_addr_page(s->page, addr_pages)
-                  ? 0 : "address +/- only on a confirmed ADDR_PAGES page (send FF00 first)";
+        why = gate_fresh(s, now_ms) && (gate_addr_page(s->page, cfg->addr_pages) ||
+                                        gate_records_move(s, k, cfg->rec_page, cfg->rec_lo))
+                  ? 0 : "address +/- only on a confirmed ADDR_PAGES page or records window";
     else if (k == 0x34 || k == 0x30)
-        why = !allow_page_select ? "data +/- is off (ALLOW_PAGE_SELECT = 0)"
+        why = !cfg->page_select ? "data +/- is off (ALLOW_PAGE_SELECT = 0)"
               : gate_page_select(s, k, now_ms) ? 0 : "data +/- only for 0:10, 00 <-> 01";
     else
         why = "not allowed";

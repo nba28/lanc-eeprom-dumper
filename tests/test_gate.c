@@ -5,10 +5,16 @@
 #include <assert.h>
 #include <stdio.h>
 
-static int ok(gate_state *s, uint8_t a, uint8_t b, uint32_t t, bool ps)
+static int okc(gate_state *s, uint8_t a, uint8_t b, uint32_t t, gate_cfg cfg)
 {
     uint8_t c[2] = {a, b};
-    return gate_check(s, c, t, GATE_ADDR_PAGES_TRV950, ps) == NULL;
+    return gate_check(s, c, t, &cfg) == NULL;
+}
+
+static int ok(gate_state *s, uint8_t a, uint8_t b, uint32_t t, bool ps)
+{
+    gate_cfg cfg = {GATE_ADDR_PAGES_TRV950, GATE_REC_PAGE_TRV950, GATE_REC_LO_TRV950, ps};
+    return okc(s, a, b, t, cfg);
 }
 
 static void reply(gate_state *s, uint8_t p, uint8_t a, uint8_t d, uint32_t t)
@@ -63,13 +69,40 @@ int main(void)
     assert(!ok(&s, 0xFF, 0x32, 201, true));              /* STORE */
     assert(!ok(&s, 0xFF, 0x01, 201, true));
 
-    /* address +/- only on a fresh, confirmed page 0, 8, A-F */
+    /* address +/- only on a fresh, confirmed page 0, 8, A-F (page 7: records window, below) */
     for (int p = 0; p < 16; p++) {
         int want = p == 0 || p == 8 || p >= 0xA;
         at(&s, (uint8_t)p, 0x00, 0, 300);
         assert(ok(&s, 0xFF, 0x38, 301, false) == want);
         at(&s, (uint8_t)p, 0x00, 0, 300);
-        assert(ok(&s, 0xFF, 0x36, 301, false) == want);
+        assert(ok(&s, 0xFF, 0x36, 301, false) == (want || p == 7));
+    }
+
+    /* records window on page 7: 00 -> FF -> ... -> A7 and back, never onto 01..A6 */
+    for (int a = 0; a < 256; a++) {
+        at(&s, 7, (uint8_t)a, 0, 310);
+        int dn = ok(&s, 0xFF, 0x36, 311, false);
+        at(&s, 7, (uint8_t)a, 0, 310);
+        int up = ok(&s, 0xFF, 0x38, 311, false);
+        assert(dn == (a == 0x00 || a > 0xA7));
+        assert(up == (a >= 0xA7));
+        if (a >= 0x01 && a <= 0xA6) assert(!dn && !up);
+        /* every allowed step lands on 00 or A7..FF */
+        if (dn) { int n = (a + 255) % 256; assert(n == 0 || n >= 0xA7); }
+        if (up) { int n = (a + 1) % 256;   assert(n == 0 || n >= 0xA7); }
+    }
+    at(&s, 7, 0x00, 0, 320);
+    assert(!ok(&s, 0xFF, 0x36, 900, false));                                  /* stale */
+    for (int p = 0; p < 16; p++) {                                            /* only page 7 */
+        at(&s, (uint8_t)p, 0xB0, 0, 330);
+        assert(ok(&s, 0xFF, 0x38, 331, false) == (p == 0 || p == 7 || p == 8 || p >= 0xA));
+    }
+    {
+        gate_cfg off = {GATE_ADDR_PAGES_TRV950, 0xFF, GATE_REC_LO_TRV950, false};
+        at(&s, 7, 0xB0, 0, 340);
+        assert(!okc(&s, 0xFF, 0x38, 341, off));
+        at(&s, 7, 0x00, 0, 340);
+        assert(!okc(&s, 0xFF, 0x36, 341, off));
     }
     at(&s, 8, 0x00, 0, 400);
     assert(!ok(&s, 0xFF, 0x38, 1000, false));            /* stale */
@@ -109,16 +142,20 @@ int main(void)
     assert(count(&s, 4001, true) == 5);     /* FF00, FF67, FF65, FF38, FF36 */
     at(&s, 5, 0x00, 0, 4000);
     assert(count(&s, 4001, true) == 3);     /* no address +/- on command pages */
+    at(&s, 7, 0x00, 0, 4000);
+    assert(count(&s, 4001, true) == 4);     /* page 7 at 00: only address - (into the window) */
+    at(&s, 7, 0x02, 0, 4000);
+    assert(count(&s, 4001, true) == 3);
     at(&s, 0, 0x10, 0, 4000);
     assert(count(&s, 4001, false) == 5 && count(&s, 4001, true) == 6);
     /* another model's page map: address +/- follows the mask, nothing else changes */
     for (int p = 0; p < 16; p++) {
-        uint8_t up[2] = {0xFF, 0x38};
+        gate_cfg m = {0x0005, 0xFF, 0, false};
         at(&s, (uint8_t)p, 0x00, 0, 5000);
-        assert((gate_check(&s, up, 5001, 0x0005, false) == NULL) == (p == 0 || p == 2));
+        assert(okc(&s, 0xFF, 0x38, 5001, m) == (p == 0 || p == 2));
     }
     at(&s, 0, 0x00, 0, 5100);
-    assert(gate_check(&s, (uint8_t[]){0xFF, 0x38}, 5101, 0x0000, false) != NULL);   /* empty mask */
-    printf("gate ok: 5 commands on EEPROM pages, 3 on command pages, +1 at 0:10 only with ALLOW_PAGE_SELECT\n");
+    assert(!okc(&s, 0xFF, 0x38, 5101, (gate_cfg){0x0000, 0xFF, 0, false}));   /* empty mask */
+    printf("gate ok: 5 commands on EEPROM pages, 3 on command pages, page 7 only 00/A7-FF, +1 at 0:10 only with ALLOW_PAGE_SELECT\n");
     return 0;
 }
