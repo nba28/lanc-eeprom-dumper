@@ -3,12 +3,14 @@
 Read a Sony camcorder's service memory over its LANC jack, using an Arduino (or similar
 board) as Sony's RM-95 service remote:
 
-- **back up the adjustment EEPROM** (factory calibration), verified by two passes
+- **back up the whole service-mode EEPROM** (factory calibration), verified by two passes
 - **usage records:** drum hours, first power-on date, last condensation, error history
 - **model info:** model name, i.LINK node ID, test-mode state
 - **any cell** with `peek`, and `diff` two dumps
 
-**Read-only:** the firmware cannot store anything to the camera.
+**Read-only:** the firmware cannot store anything to the camera. The one value it can
+change is a page-select switch in RAM, needed to reach three EEPROM pages; the script
+always sets it back. Build with `ALLOW_PAGE_SELECT = 0` to change nothing at all.
 
 **Tested** on a DCR-TRV950 (Japanese model) with an STM32F4 Discovery board; dumps match
 an earlier backup byte for byte. **Compiles** for Arduino Uno, Nano, Leonardo/Pro Micro,
@@ -29,8 +31,9 @@ script:
   stepping only the page; the script checks the camera kept the address.
 - Every sent bit is read back; a mismatch stops at once ("COLLISION").
 - A watchdog reset releases the line if the firmware ever hangs.
-- Optional, off by default: `ALLOW_PAGE_SELECT = 1` allows toggling the RAM switch at
-  0:10 (00 ↔ 01) to reach EEPROM pages 1B/1E/1F. `dump-ext` always sets it back.
+- `ALLOW_PAGE_SELECT = 1` (default) allows one RAM switch, 0:10, to step between 00 and
+  01, only from a value the camera has just shown twice. It shows EEPROM pages 1B/1E/1F
+  in place of B/E/F; `dump` sets it back to 00 and confirms, even if the dump fails.
 
 Tests: `tests/test_gate.c` (firmware gate) and `lancdump.py selftest` (script against a
 simulated camera).
@@ -80,15 +83,15 @@ python3 host/lancdump.py stats      # drum hours, dates, error history (~1 min)
 python3 host/lancdump.py specs      # model name, i.LINK ID, test mode
 python3 host/lancdump.py stats dumps/eeprom-….bin  # offline, from a saved dump
 python3 host/lancdump.py peek 7 A7 3  # any cells: page, address, count
-python3 host/lancdump.py dump       # EEPROM 8, A-F (two passes) + usage records (~13 min)
-python3 host/lancdump.py dump-ext   # 1B/1E/1F, needs ALLOW_PAGE_SELECT = 1
-python3 host/lancdump.py pagesel 0  # only if dump-ext was cut off
+python3 host/lancdump.py dump       # whole EEPROM: 8, A-F, 1B/1E/1F + usage records (~18 min)
+python3 host/lancdump.py pagesel 0  # only if a dump was cut off during 1B/1E/1F
 python3 host/lancdump.py diff a.bin b.bin
 ```
 
 Run the camera on AC power in VTR/PLAY mode and don't touch it during the dump. Add
-`--port ...` if there are several serial ports. Results go to `./dumps/`: a 4096-byte
-`.bin` (byte = page × 256 + address), a readable `.txt` and a raw log. Power-cycle the
+`--port ...` if there are several serial ports. Results go to `./dumps/`: two 4096-byte
+`.bin` files (byte = page × 256 + address; `eeprom-1B1E1F-…` holds 1B/1E/1F at the
+place of B/E/F), each with a readable `.txt`, plus a raw log. Power-cycle the
 camera when done.
 
 Example `stats` output (from the simulator in `selftest`):
@@ -115,7 +118,7 @@ DCR-TRV940/TRV950 memory map:
 | Page | Contents | Read by |
 |---|---|---|
 | 8, A-F | EEPROM: adjustment data | `dump` |
-| 1B, 1E, 1F | EEPROM, shown as B/E/F while 0:10 = 01 | `dump-ext` |
+| 1B, 1E, 1F | EEPROM, shown as B/E/F while 0:10 = 01 | `dump` |
 | 7 | usage records (A7-A9 hours, B0-C6 errors, C8-CD dates) | `stats`, `dump` |
 | 0, 1, 2-6, 9 | switches, live values, registers | `peek` only |
 
@@ -125,7 +128,7 @@ and add an entry to `MODELS` in `lancdump.py`. `dump --pages 8,A-F` works withou
 
 ## Sharing a dump
 
-Send the `.bin` and `.txt` with the exact model and region. The EEPROM holds the
+Send both `.bin` files and their `.txt` with the exact model and region. The EEPROM holds the
 camera's i.LINK ID (unique per camera), so share it only with people you trust.
 
 **Wanted:** dumps from US, Canadian or general-export (E) DCR-TRV950s; TRV940s and PAL TRV950Es help too. Please [open an issue](../../issues/new?template=eeprom-dump.yml).

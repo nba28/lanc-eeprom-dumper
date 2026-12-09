@@ -28,9 +28,9 @@ body:
     attributes:
       label: Dump files
       description: >
-        Put the .bin and .txt from ./dumps/ into a .zip and drag it here
-        (GitHub doesn't accept .bin attachments directly). Include the
-        1B/1E/1F files too if you ran dump-ext.
+        Put the .bin and .txt files from ./dumps/ (both eeprom-... and
+        eeprom-1B1E1F-...) into a .zip and drag it here (GitHub doesn't
+        accept .bin attachments directly).
     validations:
       required: true
   - type: textarea

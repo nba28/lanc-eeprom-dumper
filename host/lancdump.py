@@ -10,10 +10,10 @@
   python3 lancdump.py stats [A.bin]     drum hours, first power-on, condensation, error history
   python3 lancdump.py specs [A.bin]     model name, i.LINK ID, test mode / page select state
                                         (with a dump file: offline, only what the dump holds)
-  python3 lancdump.py dump              EEPROM pages (8, A-F), read twice, compared, saved, plus
-                                        the usage records (page 7), read live (~13 min)
-  python3 lancdump.py dump-ext          pages 1B/1E/1F (needs ALLOW_PAGE_SELECT = 1 in the sketch):
-                                        0:10 = 01, dump B/E/F, 0:10 back to 00 (~5 min)
+  python3 lancdump.py dump              the whole service-mode EEPROM (~18 min): pages 8, A-F
+                                        plus the usage records (page 7), then 1B/1E/1F (0:10 = 01,
+                                        dump B/E/F, 0:10 back to 00); each read twice and compared
+  python3 lancdump.py dump-ext          only 1B/1E/1F (~5 min)
   python3 lancdump.py pagesel 0         put 0:10 back to 00 if dump-ext was cut off
   python3 lancdump.py diff A.bin B.bin  list the EEPROM bytes that differ between two dumps
   python3 lancdump.py selftest          run the logic against a fake camera (no hardware)
@@ -398,6 +398,17 @@ def dump_ext(r, out_dir=OUT_DIR):
     return got, unstable
 
 
+def dump_all(r, out_dir=OUT_DIR, pages=None):
+    """`dump`: the given pages, or the model's whole EEPROM including 1B/1E/1F."""
+    dump(r, out_dir, pages)
+    if pages or not MODEL.get('ext'):
+        return
+    if 'pagesel=on' in (r.info_line or ''):
+        dump_ext(r, out_dir)
+    else:
+        print('1B/1E/1F NOT read: the sketch has ALLOW_PAGE_SELECT = 0 (strictly read-only)')
+
+
 def diff(path_a, path_b):
     a, b = open(path_a, 'rb').read(), open(path_b, 'rb').read()
     if len(a) != 4096 or len(b) != 4096:
@@ -641,8 +652,16 @@ def selftest():
         raise AssertionError('stats ran although the address was not kept')
     except LancError as e:
         assert 'does not keep the address' in str(e) and not other.refused
-    ro = Lanc(FakePort(pagesel=False))   # strictly read-only sketch: dump-ext refuses up front
+    fake.mem[0x010] = 0
+    with tempfile.TemporaryDirectory() as d:   # `dump`: the whole EEPROM, 0:10 set back
+        dump_all(r, d)
+        assert len(glob.glob(d + '/eeprom-2*.bin')) == len(glob.glob(d + '/eeprom-1B*.bin')) == 1
+    assert fake.data_cmds == [DATA_UP, DATA_DN] * 2 and fake.mem[0x010] == 0, fake.data_cmds
+    ro = Lanc(FakePort(pagesel=False))   # strictly read-only sketch: no 1B/1E/1F, no data +/-
     ro.info()
+    with tempfile.TemporaryDirectory() as d:
+        dump_all(ro, d)
+        assert not glob.glob(d + '/eeprom-1B*') and not ro.port.data_cmds
     try:
         dump_ext(ro)
         raise AssertionError('dump-ext ran on a read-only sketch')
@@ -726,7 +745,7 @@ def main():
         elif mode == 'specs':
             print('\n'.join(specs(r)))
         elif mode == 'dump':
-            dump(r, pages=pages)
+            dump_all(r, pages=pages)
         elif mode == 'dump-ext':
             dump_ext(r)
         elif mode == 'pagesel':
